@@ -1,0 +1,485 @@
+name: Build FNF Bot
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Generate project files
+        run: |
+          mkdir -p app/src/main/java/com/nxzry/fnfbot app/src/main/res/xml app/src/main/res/values
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "fnfbot"
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=false
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+          android {
+              namespace 'com.nxzry.fnfbot'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.nxzry.fnfbot'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <application
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.DeviceDefault.Light">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="landscape">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".BotService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+                  <service
+                      android:name=".BotAccessibility"
+                      android:exported="false"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources>
+              <string name="app_name">FNF Bot</string>
+              <string name="a11y_desc">Lets FNF Bot tap the screen for you while playing.</string>
+          </resources>
+          EOF
+
+          cat > app/src/main/res/xml/accessibility_config.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:description="@string/a11y_desc"
+              android:notificationTimeout="100" />
+          EOF
+
+          cat > app/src/main/java/com/nxzry/fnfbot/BotAccessibility.java <<'EOF'
+          package com.nxzry.fnfbot;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.accessibilityservice.GestureDescription;
+          import android.content.Intent;
+          import android.graphics.Path;
+          import android.view.accessibility.AccessibilityEvent;
+
+          public class BotAccessibility extends AccessibilityService {
+              static volatile BotAccessibility instance;
+
+              @Override
+              protected void onServiceConnected() {
+                  instance = this;
+              }
+
+              @Override
+              public boolean onUnbind(Intent intent) {
+                  instance = null;
+                  return super.onUnbind(intent);
+              }
+
+              @Override
+              public void onAccessibilityEvent(AccessibilityEvent event) {}
+
+              @Override
+              public void onInterrupt() {}
+
+              // Tap several x positions at the same time (one finger each).
+              void tap(float[] xs, int n, float y, long durationMs) {
+                  if (n <= 0) return;
+                  GestureDescription.Builder b = new GestureDescription.Builder();
+                  for (int i = 0; i < n; i++) {
+                      Path p = new Path();
+                      p.moveTo(xs[i], y);
+                      b.addStroke(new GestureDescription.StrokeDescription(p, 0, durationMs));
+                  }
+                  dispatchGesture(b.build(), null, null);
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/nxzry/fnfbot/BotService.java <<'EOF'
+          package com.nxzry.fnfbot;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.ServiceInfo;
+          import android.graphics.PixelFormat;
+          import android.hardware.display.DisplayManager;
+          import android.hardware.display.VirtualDisplay;
+          import android.media.Image;
+          import android.media.ImageReader;
+          import android.media.projection.MediaProjection;
+          import android.media.projection.MediaProjectionManager;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.HandlerThread;
+          import android.os.IBinder;
+          import android.os.Process;
+          import android.util.DisplayMetrics;
+          import android.view.WindowManager;
+
+          import java.nio.ByteBuffer;
+
+          public class BotService extends Service {
+              static final String ACTION_STOP = "stop";
+              static volatile boolean running = false;
+
+              private MediaProjection projection;
+              private ImageReader reader;
+              private VirtualDisplay vd;
+              private HandlerThread thread;
+              private Handler handler;
+
+              private int fullW, fullH, w, h;
+              private int xStart;
+              private float detectY;
+              private final long[] lastFire = new long[4];
+              private final boolean[] armed = {true, true, true, true};
+              private final float[] xs = new float[4];
+              private int threshold = 4;
+              private long cooldown = 55;
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  if (intent == null || running) return START_NOT_STICKY;
+
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(new NotificationChannel("bot", "FNF Bot", NotificationManager.IMPORTANCE_LOW));
+                  Intent stop = new Intent(this, BotService.class).setAction(ACTION_STOP);
+                  PendingIntent pi = PendingIntent.getService(this, 0, stop, PendingIntent.FLAG_IMMUTABLE);
+                  Notification n = new Notification.Builder(this, "bot")
+                          .setContentTitle("FNF Bot is playing")
+                          .setContentText("Tap to stop")
+                          .setSmallIcon(android.R.drawable.ic_media_play)
+                          .setContentIntent(pi)
+                          .addAction(new Notification.Action.Builder(null, "STOP", pi).build())
+                          .build();
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+                  } else {
+                      startForeground(1, n);
+                  }
+
+                  int code = intent.getIntExtra("code", 0);
+                  Intent data = intent.getParcelableExtra("data");
+                  MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+                  projection = mpm.getMediaProjection(code, data);
+
+                  thread = new HandlerThread("bot", Process.THREAD_PRIORITY_URGENT_DISPLAY);
+                  thread.start();
+                  handler = new Handler(thread.getLooper());
+                  projection.registerCallback(new MediaProjection.Callback() {
+                      @Override
+                      public void onStop() {
+                          stopSelf();
+                      }
+                  }, handler);
+
+                  SharedPreferences p = getSharedPreferences("p", 0);
+                  boolean down = p.getBoolean("down", false);
+                  boolean middle = p.getBoolean("middle", false);
+                  float lead = p.getInt("lead", 14) / 100f;
+
+                  DisplayMetrics dm = new DisplayMetrics();
+                  ((WindowManager) getSystemService(WINDOW_SERVICE)).getDefaultDisplay().getRealMetrics(dm);
+                  fullW = dm.widthPixels;
+                  fullH = dm.heightPixels;
+                  w = fullW / 2;
+                  h = fullH / 2;
+                  xStart = middle ? 0 : w / 2;
+
+                  float strumY = down ? 0.88f : 0.12f;
+                  detectY = down ? strumY - lead : strumY + lead;
+                  detectY = Math.max(0.05f, Math.min(0.95f, detectY));
+
+                  for (int i = 0; i < 4; i++) xs[i] = fullW * (i + 0.5f) / 4f;
+
+                  reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
+                  reader.setOnImageAvailableListener(r -> onFrame(r), handler);
+                  vd = projection.createVirtualDisplay("fnfbot", w, h, dm.densityDpi,
+                          DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, handler);
+                  running = true;
+                  return START_NOT_STICKY;
+              }
+
+              // 0 = left (purple), 1 = down (cyan), 2 = up (green), 3 = right (red)
+              private static int classify(int r, int g, int b) {
+                  int max = Math.max(r, Math.max(g, b));
+                  int min = Math.min(r, Math.min(g, b));
+                  if (max < 150) return -1;
+                  float d = max - min;
+                  if (d / max < 0.5f) return -1;
+                  float hue;
+                  if (max == r) hue = 60f * (((g - b) / d) % 6);
+                  else if (max == g) hue = 60f * ((b - r) / d + 2);
+                  else hue = 60f * ((r - g) / d + 4);
+                  if (hue < 0) hue += 360;
+                  if (hue >= 285 && hue <= 335) return 0;
+                  if (hue >= 165 && hue <= 200) return 1;
+                  if (hue >= 90 && hue <= 145) return 2;
+                  if (hue >= 348 || hue <= 14) return 3;
+                  return -1;
+              }
+
+              private void onFrame(ImageReader r) {
+                  Image img = null;
+                  try {
+                      img = r.acquireLatestImage();
+                      if (img == null) return;
+                      Image.Plane pl = img.getPlanes()[0];
+                      ByteBuffer buf = pl.getBuffer();
+                      int rs = pl.getRowStride();
+                      int ps = pl.getPixelStride();
+                      int[] cnt = new int[4];
+                      int yc = (int) (detectY * h);
+                      for (int y = Math.max(0, yc - 2); y <= Math.min(h - 1, yc + 2); y++) {
+                          for (int x = xStart; x < w; x += 2) {
+                              int o = y * rs + x * ps;
+                              int l = classify(buf.get(o) & 255, buf.get(o + 1) & 255, buf.get(o + 2) & 255);
+                              if (l >= 0) cnt[l]++;
+                          }
+                      }
+                      long now = System.currentTimeMillis();
+                      float[] fire = new float[4];
+                      int n = 0;
+                      for (int l = 0; l < 4; l++) {
+                          if (cnt[l] >= threshold) {
+                              if (armed[l] && now - lastFire[l] > cooldown) {
+                                  fire[n++] = xs[l];
+                                  lastFire[l] = now;
+                                  armed[l] = false;
+                              }
+                          } else {
+                              armed[l] = true;
+                          }
+                      }
+                      BotAccessibility a = BotAccessibility.instance;
+                      if (n > 0 && a != null) a.tap(fire, n, fullH * 0.5f, 30);
+                  } catch (Exception ignored) {
+                  } finally {
+                      if (img != null) img.close();
+                  }
+              }
+
+              @Override
+              public void onDestroy() {
+                  running = false;
+                  try { if (vd != null) vd.release(); } catch (Exception ignored) {}
+                  try { if (reader != null) reader.close(); } catch (Exception ignored) {}
+                  try { if (projection != null) projection.stop(); } catch (Exception ignored) {}
+                  if (thread != null) thread.quitSafely();
+                  super.onDestroy();
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/nxzry/fnfbot/MainActivity.java <<'EOF'
+          package com.nxzry.fnfbot;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.media.projection.MediaProjectionManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.CheckBox;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.SeekBar;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+              private SharedPreferences prefs;
+              private TextView status;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  prefs = getSharedPreferences("p", 0);
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 0);
+                  }
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(48, 32, 48, 32);
+
+                  TextView title = new TextView(this);
+                  title.setText("FNF Bot");
+                  title.setTextSize(22);
+                  root.addView(title);
+
+                  status = new TextView(this);
+                  root.addView(status);
+
+                  Button acc = new Button(this);
+                  acc.setText("1. Enable accessibility service (FNF Bot)");
+                  acc.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                  root.addView(acc);
+
+                  CheckBox down = new CheckBox(this);
+                  down.setText("Downscroll (arrows at the bottom)");
+                  down.setChecked(prefs.getBoolean("down", false));
+                  down.setOnCheckedChangeListener((c, v) -> prefs.edit().putBoolean("down", v).apply());
+                  root.addView(down);
+
+                  CheckBox mid = new CheckBox(this);
+                  mid.setText("Middlescroll (your arrows in the center, opponent hidden)");
+                  mid.setChecked(prefs.getBoolean("middle", false));
+                  mid.setOnCheckedChangeListener((c, v) -> prefs.edit().putBoolean("middle", v).apply());
+                  root.addView(mid);
+
+                  final TextView leadLabel = new TextView(this);
+                  root.addView(leadLabel);
+                  SeekBar lead = new SeekBar(this);
+                  lead.setMax(36);
+                  int cur = prefs.getInt("lead", 14);
+                  lead.setProgress(cur - 4);
+                  leadLabel.setText("Hit distance (lower = taps later, higher = taps earlier): " + cur + "%");
+                  lead.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      public void onProgressChanged(SeekBar s, int p, boolean u) {
+                          prefs.edit().putInt("lead", p + 4).apply();
+                          leadLabel.setText("Hit distance (lower = taps later, higher = taps earlier): " + (p + 4) + "%");
+                      }
+                      public void onStartTrackingTouch(SeekBar s) {}
+                      public void onStopTrackingTouch(SeekBar s) {}
+                  });
+                  root.addView(lead);
+
+                  Button start = new Button(this);
+                  start.setText("2. Start bot (then open FNF)");
+                  start.setOnClickListener(v -> {
+                      if (BotAccessibility.instance == null) {
+                          Toast.makeText(this, "Enable the accessibility service first", Toast.LENGTH_LONG).show();
+                          return;
+                      }
+                      MediaProjectionManager m = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+                      startActivityForResult(m.createScreenCaptureIntent(), 1);
+                  });
+                  root.addView(start);
+
+                  Button stop = new Button(this);
+                  stop.setText("Stop bot");
+                  stop.setOnClickListener(v -> startService(new Intent(this, BotService.class).setAction(BotService.ACTION_STOP)));
+                  root.addView(stop);
+
+                  ScrollView sv = new ScrollView(this);
+                  sv.addView(root);
+                  setContentView(sv);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  status.setText("Accessibility: " + (BotAccessibility.instance != null ? "ON" : "OFF")
+                          + "   Bot: " + (BotService.running ? "RUNNING" : "stopped"));
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  super.onActivityResult(req, res, data);
+                  if (req == 1 && res == RESULT_OK) {
+                      Intent i = new Intent(this, BotService.class);
+                      i.putExtra("code", res);
+                      i.putExtra("data", data);
+                      startForegroundService(i);
+                      moveTaskToBack(true);
+                  }
+              }
+          }
+          EOF
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fnf-bot-apk
+          path: app/build/outputs/apk/debug/*.apk
