@@ -205,7 +205,7 @@ jobs:
               private Handler handler;
 
               private int fullW, fullH, w, h;
-              private int xStart;
+              private int xStart, xEnd;
               private float detectY;
               private final long[] lastFire = new long[4];
               private final boolean[] armed = {true, true, true, true};
@@ -259,9 +259,8 @@ jobs:
                   }, handler);
 
                   SharedPreferences p = getSharedPreferences("p", 0);
-                  boolean down = p.getBoolean("down", false);
-                  boolean middle = p.getBoolean("middle", false);
-                  float lead = p.getInt("lead", 14) / 100f;
+                  boolean down = p.getBoolean("down2", true);
+                  float lead = p.getInt("lead2", 5) / 100f;
 
                   DisplayMetrics dm = new DisplayMetrics();
                   ((WindowManager) getSystemService(WINDOW_SERVICE)).getDefaultDisplay().getRealMetrics(dm);
@@ -269,9 +268,10 @@ jobs:
                   fullH = dm.heightPixels;
                   w = fullW / 2;
                   h = fullH / 2;
-                  xStart = middle ? 0 : w / 2;
+                  xStart = (int) (w * p.getInt("xl", 20) / 100f);
+                  xEnd = (int) (w * p.getInt("xr", 80) / 100f);
 
-                  float strumY = down ? 0.88f : 0.12f;
+                  float strumY = p.getInt("strum", 83) / 100f;
                   detectY = down ? strumY - lead : strumY + lead;
                   detectY = Math.max(0.05f, Math.min(0.95f, detectY));
 
@@ -316,7 +316,7 @@ jobs:
                       int[] cnt = new int[4];
                       int yc = (int) (detectY * h);
                       for (int y = Math.max(0, yc - 2); y <= Math.min(h - 1, yc + 2); y++) {
-                          for (int x = xStart; x < w; x += 2) {
+                          for (int x = xStart; x < xEnd; x += 2) {
                               int o = y * rs + x * ps;
                               int l = classify(buf.get(o) & 255, buf.get(o + 1) & 255, buf.get(o + 2) & 255);
                               if (l >= 0) cnt[l]++;
@@ -406,33 +406,14 @@ jobs:
                   root.addView(acc);
 
                   CheckBox down = new CheckBox(this);
-                  down.setText("Downscroll (arrows at the bottom)");
-                  down.setChecked(prefs.getBoolean("down", false));
-                  down.setOnCheckedChangeListener((c, v) -> prefs.edit().putBoolean("down", v).apply());
+                  down.setText("Downscroll (notes fall toward the arrows at the bottom)");
+                  down.setChecked(prefs.getBoolean("down2", true));
+                  down.setOnCheckedChangeListener((c, v) -> prefs.edit().putBoolean("down2", v).apply());
                   root.addView(down);
-
-                  CheckBox mid = new CheckBox(this);
-                  mid.setText("Middlescroll (your arrows in the center, opponent hidden)");
-                  mid.setChecked(prefs.getBoolean("middle", false));
-                  mid.setOnCheckedChangeListener((c, v) -> prefs.edit().putBoolean("middle", v).apply());
-                  root.addView(mid);
-
-                  final TextView leadLabel = new TextView(this);
-                  root.addView(leadLabel);
-                  SeekBar lead = new SeekBar(this);
-                  lead.setMax(36);
-                  int cur = prefs.getInt("lead", 14);
-                  lead.setProgress(cur - 4);
-                  leadLabel.setText("Hit distance (lower = taps later, higher = taps earlier): " + cur + "%");
-                  lead.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-                      public void onProgressChanged(SeekBar s, int p, boolean u) {
-                          prefs.edit().putInt("lead", p + 4).apply();
-                          leadLabel.setText("Hit distance (lower = taps later, higher = taps earlier): " + (p + 4) + "%");
-                      }
-                      public void onStartTrackingTouch(SeekBar s) {}
-                      public void onStopTrackingTouch(SeekBar s) {}
-                  });
-                  root.addView(lead);
+                  addSlider(root, "Arrow row height (0 = top, 100 = bottom)", "strum", 5, 95, 83);
+                  addSlider(root, "Hit distance before the arrows (higher = taps earlier)", "lead2", 0, 30, 5);
+                  addSlider(root, "Scan from left edge", "xl", 0, 90, 20);
+                  addSlider(root, "Scan to right edge", "xr", 10, 100, 80);
 
                   Button start = new Button(this);
                   start.setText("2. Start bot (then open FNF)");
@@ -454,6 +435,25 @@ jobs:
                   ScrollView sv = new ScrollView(this);
                   sv.addView(root);
                   setContentView(sv);
+              }
+
+              private void addSlider(LinearLayout root, final String label, final String key, final int min, final int max, int def) {
+                  final TextView t = new TextView(this);
+                  SeekBar s = new SeekBar(this);
+                  s.setMax(max - min);
+                  int cur = prefs.getInt(key, def);
+                  s.setProgress(cur - min);
+                  t.setText(label + ": " + cur + "%");
+                  s.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      public void onProgressChanged(SeekBar sb, int pr, boolean u) {
+                          prefs.edit().putInt(key, pr + min).apply();
+                          t.setText(label + ": " + (pr + min) + "%");
+                      }
+                      public void onStartTrackingTouch(SeekBar sb) {}
+                      public void onStopTrackingTouch(SeekBar sb) {}
+                  });
+                  root.addView(t);
+                  root.addView(s);
               }
 
               @Override
@@ -478,7 +478,7 @@ jobs:
           EOF
 
       - name: Build APK
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleDebug --no-daemon || (sleep 45 && gradle assembleDebug --no-daemon) || (sleep 90 && gradle assembleDebug --no-daemon)
       - uses: actions/upload-artifact@v4
         with:
           name: fnf-bot-apk
